@@ -22,6 +22,7 @@
 #
 # Exit codes: 0 success (possibly with warnings), 1 failed, 2 preflight blocked,
 #             130 interrupted.
+# Claude generated - no guarantees, no refunds
 
 set -uo pipefail
 umask 022
