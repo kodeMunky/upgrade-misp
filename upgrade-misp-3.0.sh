@@ -2,10 +2,59 @@
 #
 # upgrade-misp-3.0.sh - upgrade a MISP 2.5 server installation to MISP 3.0
 #
-# Follows the upstream procedure:
-#   https://www.misp-project.org/2026/12/10/misp.3.0.0.released.html/#upgrading-from-misp-25
-#   https://github.com/MISP/MISP/blob/3.0/docs/UPGRADE.md
-#   https://github.com/MISP/MISP/blob/3.0/docs/background-jobs-migration-guide.md
+# DOCUMENTATION
+# Comments below cite these sources by tag, followed by the section anchor.
+# For example, "[GUIDE] #steps, step 2" is step 2 at .../docs/UPGRADE.md#steps
+#
+#   [POST]   MISP 3.0 release post, "Upgrading from MISP 2.5"
+#            https://www.misp-project.org/2026/12/10/misp.3.0.0.released.html/#upgrading-from-misp-25
+#   [GUIDE]  MISP upgrade guide
+#            https://github.com/MISP/MISP/blob/3.0/docs/UPGRADE.md
+#   [JOBS]   Migration guide to the Supervisor background jobs
+#            https://github.com/MISP/MISP/blob/3.0/docs/background-jobs-migration-guide.md
+#   [INST]   Official installers (packages and PHP settings per distribution)
+#            https://github.com/MISP/MISP/tree/3.0/INSTALL
+#
+# "Script addition" marks a safeguard or convenience that the official
+# instructions do not contain.
+#
+# HOW THE OFFICIAL INSTRUCTIONS MAP TO THIS SCRIPT
+#
+#   Official instruction                       Source                    Function
+#   -----------------------------------------  ------------------------  -------------
+#   PHP 8.3, MariaDB 10.11 / MySQL 8.4         [POST] #before-you-start  detect_php
+#                                              [GUIDE] #requirements     check_db
+#   Free disk space, 3.5 x attributes          [POST] #before-you-start  check_disk
+#   Move CakeResque workers to Supervisor      [JOBS]                    s_workers
+#   Back up, and check that it restores        [POST] #on-a-server, 1    s_backup
+#   Update code and submodules                 [POST] #on-a-server, 2    s_code
+#   composer install                           [POST] #on-a-server, 2    s_composer
+#   pip install -r requirements.txt            [POST] #on-a-server, 2    s_python
+#   Admin migrationStatus, Admin runUpgrade    [POST] #on-a-server, 3, 4 s_convert
+#                                              [GUIDE] #steps, step 1
+#   Restart Apache or PHP-FPM                  [POST] #on-a-server, 5    s_restart
+#                                              [GUIDE] #steps, step 2
+#   Recorrelation, top correlations, logs      [POST] #on-a-server, 6    report_followup
+#                                              [GUIDE] #steps, 3, 4, 6
+#   Monitor migrations_pending / _failed       [GUIDE] #schema-monitoring-after-the-migration-ledger
+#                                                                        s_verify, report_followup
+#
+# WHERE THE SCRIPT DIFFERS FROM THE OFFICIAL COMMANDS, AND WHY
+#   - It takes MISP offline before the backup, not only during runUpgrade, so
+#     that no data entered after the backup can be lost in a rollback.
+#   - The dump omits --databases, so that it can be restored under another name.
+#     Create the target database before you restore it (see RESTORE.txt).
+#   - It sets the old composer.lock aside, because that file pins 2.5 packages.
+#   - It starts the 'scheduler' worker automatically; [JOBS] has autostart=false.
+#
+# HOW THE SCRIPT RUNS
+#   1. Read the options and prepare the log, lock and temporary directory.
+#   2. preflight: check everything. Stop here if anything blocks the upgrade.
+#   3. Ask for confirmation.
+#   4. Run the s_* functions one by one through step().
+#   5. on_exit: write the report, whether the run succeeded or not.
+#   A run that stopped can be started again; it continues from the state file.
+#   The flow diagram misp-upgrade-flow.svg shows the same sequence.
 #
 # THE UPGRADE IS ONE-WAY. MISP 2.5 cannot use a converted database. The only
 # rollback is the backup that this script takes. Rehearse on a copy first.
@@ -22,21 +71,30 @@
 #
 # Exit codes: 0 success (possibly with warnings), 1 failed, 2 preflight blocked,
 #             130 interrupted.
-# Claude generated - no guarantees, no refunds
 
+# -u          treat an unset variable as an error
+# -o pipefail a pipeline fails when any command in it fails
+# Not -e: each step tests its own commands, so that it can explain a failure.
 set -uo pipefail
 umask 022
 export LC_ALL=C.UTF-8
 
-############################## defaults ########################################
+##############################################################################
+# SECTION 1: DEFAULTS AND COMMAND LINE OPTIONS
+#
+# Most values can be changed with an option; see usage() below.
+##############################################################################
 
+# Paths and account that the official instructions use ([POST] #on-a-server)
 MISP_PATH=/var/www/MISP
 WEB_USER=www-data
 GIT_REF=3.0
+# Where this script keeps backups, logs and temporary files
 BACKUP_ROOT=/var/backups/misp-upgrade
 LOG_ROOT=/var/log/misp-upgrade
 TMP_ROOT=/tmp
 DB_TMP_ROOT=
+# Optional overrides; empty or 0 means "not used"
 DB_DEFAULTS_FILE=
 PHP_OVERRIDE=
 CHECK_ONLY=0
@@ -46,10 +104,12 @@ TEST_RESTORE=0
 SKIP_DISK=0
 SKIP_TMUX=0
 
+# Minimum versions: [POST] #before-you-start and [GUIDE] #requirements
 MIN_PHP=8.3
 MIN_MARIADB=10.11
 MIN_MYSQL=8.4
 
+# Text for --help
 usage() {
     cat <<EOF
 Upgrade a MISP 2.5 server installation to MISP 3.0.
@@ -86,7 +146,9 @@ With sudo, keep them: sudo --preserve-env=https_proxy,COMPOSER_HOME $0
 EOF
 }
 
+# Stop when an option that needs a value has none
 need_arg() { [ -n "${2:-}" ] || { echo "Option $1 needs a value." >&2; exit 2; }; }
+# Read the command line, one option at a time
 while [ $# -gt 0 ]; do
     case $1 in
         --check) CHECK_ONLY=1 ;;
@@ -109,12 +171,21 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# Root is needed for packages, services and backups. MISP commands themselves
+# run as the web server user, as in [POST] #on-a-server; see as_web().
 [ "$(id -u)" -eq 0 ] || { echo "Run this script as root (sudo)." >&2; exit 2; }
 
+# MariaDB setting that --db-tmp-dir writes; "zz" makes it the last file read
 DB_TMP_CONF=/etc/mysql/mariadb.conf.d/zz-misp-upgrade-tmpdir.cnf
 
-############################## state and output ################################
+##############################################################################
+# SECTION 2: RUN STATE, LOGGING AND HELPER FUNCTIONS
+#
+# Script addition. Nothing in this section changes MISP. It prepares the log,
+# the lock and the temporary directory, and defines the helpers used later.
+##############################################################################
 
+# Names and paths for this run
 TS=$(date +%Y%m%d-%H%M%S)
 START=$SECONDS
 APP=$MISP_PATH/app
@@ -123,6 +194,7 @@ STATE_FILE=$BACKUP_ROOT/state
 LOG=$LOG_ROOT/upgrade-$TS.log
 REPORT=$LOG_ROOT/report-$TS.txt
 
+# Results collected for the report
 STEPS=()        # "STATUS|seconds|name|detail"
 WARNINGS=()
 BLOCKERS=()
@@ -133,6 +205,10 @@ CURRENT_STEP=
 STEP_START=0
 FAIL_REASON=
 DETAIL=
+# How far the run got. STAGE decides which recovery advice the report gives:
+#   none       nothing changed          offline    only taken offline
+#   code       code may be 3.0          database   conversion started
+#   converted  conversion complete
 STARTED=0       # 1 once the script starts changing the system
 STAGE=none      # none | offline | code | database | converted
 RESUME=0
@@ -140,12 +216,16 @@ BACKUP_DIR=
 NEW_VERSION=-
 FINAL_MIGRATIONS=- FINAL_WORKERS=- FINAL_HTTP=- FINAL_LIVE=-
 
+# Logs are readable by root only
 install -d -m 0700 "$LOG_ROOT" || exit 2
 install -m 0600 /dev/null "$LOG" || exit 2
 
+# Lock file: two upgrades must never run at the same time
 exec 9>/run/lock/misp-upgrade.lock
 flock -n 9 || { echo "Another run of this script is in progress." >&2; exit 2; }
 
+# Private temporary directory (--tmp-dir), removed when the script ends. Its
+# "web" part belongs to the web server user, for Composer, pip and git.
 [ -d "$TMP_ROOT" ] || { echo "Temporary directory does not exist: $TMP_ROOT" >&2; exit 2; }
 TMP_ROOT=$(realpath "$TMP_ROOT")
 TMP=$(mktemp -d "${TMP_ROOT%/}/misp-upgrade.XXXXXX") || { echo "Cannot write to $TMP_ROOT." >&2; exit 2; }
@@ -156,12 +236,16 @@ sudo -u "$WEB_USER" test -w "$TMP/web" ||
     { echo "$WEB_USER cannot enter $TMP_ROOT. Choose another --tmp-dir or correct its permissions." >&2; exit 2; }
 export TMPDIR=$TMP # for the programs that this script starts
 
+# Colours only on a terminal, not in files or pipes
 if [ -t 1 ]; then
     R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'
 else
     R='' G='' Y='' B='' N=''
 fi
 
+# say   screen and log          log    log only
+# warn  carry on, but report    block  preflight: do not start
+# fail  remember why the current step failed
 say()  { printf '%s\n' "$*"; printf '%s\n' "$*" >>"$LOG"; }
 log()  { printf '[%s] %s\n' "$(date +%T)" "$*" >>"$LOG"; }
 warn() { WARNINGS+=("$*"); log "WARNING: $*"; }
@@ -191,6 +275,8 @@ as_web() {
 }
 # MISP keeps its own temporary directory: jobs that it queues can outlive this run.
 cake() { as_web env -u TMPDIR "$CAKE" "$@"; }
+# git in the MISP directory. File mode changes are ignored: administrators often
+# adjust permissions, and that is not a code change.
 gitw() { as_web git -C "$MISP_PATH" -c safe.directory='*' -c core.fileMode=false "$@"; }
 
 # step "name" function: run one step, time it and record it for the report.
@@ -228,6 +314,9 @@ state_set() {
     sed -i "/^$1=/d" "$STATE_FILE" && printf '%s=%s\n' "$1" "$2" >>"$STATE_FILE"
 }
 
+# ver_ge A B   true when version A is B or later
+# human, hms   readable sizes and durations
+# misp_version version of the code on disk, from VERSION.json
 ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
 human() { numfmt --to=iec --suffix=B "${1:-0}"; }
 hms() { printf '%02d:%02d:%02d' $(($1 / 3600)) $(($1 % 3600 / 60)) $(($1 % 60)); }
@@ -245,9 +334,12 @@ get_setting() {
         $v = $j["value"] ?? "";
         echo is_bool($v) ? ($v ? "true" : "false") : (is_scalar($v) ? $v : "");'
 }
+# MISP reports booleans as true or 1
 truthy() { [[ $1 == true || $1 == 1 ]]; }
 
-# "pending failed deferred applied" from the 3.0 migration ledger.
+# Prints "pending failed deferred applied" counts from the migration ledger, the
+# record of schema changes that replaces db_version in 3.0.
+# [GUIDE] #schema-monitoring-after-the-migration-ledger
 migration_counts() {
     cake Admin migrationStatus --json 2>>"$LOG" | php -r '
         $s = stream_get_contents(STDIN);
@@ -256,8 +348,14 @@ migration_counts() {
         foreach (["pending", "failed", "deferred", "applied"] as $k) { echo count($j[$k]), " "; }'
 }
 
-############################## report ##########################################
+##############################################################################
+# SECTION 3: REPORT, RECOVERY ADVICE AND CLEAN-UP
+#
+# Script addition. on_exit runs however the script ends, so a failed or
+# interrupted upgrade also leaves a report that says what to do next.
+##############################################################################
 
+# Write the report to the log directory and show it on the screen
 write_report() {
     local s st sec name det i line
     line=$(printf '%.0s=' {1..78})
@@ -308,6 +406,9 @@ write_report() {
     cat "$REPORT"
 }
 
+# After a failure: advice that matches how far the run got (STAGE).
+# The advice for "database" follows [GUIDE] #steps, step 1: fix the cause, look
+# for a statement that is still running, and run the upgrade again.
 report_recovery() {
     echo " WHAT HAPPENED AND WHAT TO DO"
     echo "   Stopped at: ${FAILED_STEP:-interrupted}"
@@ -349,6 +450,12 @@ report_recovery() {
     esac
 }
 
+# After a success: the work that is left for the administrator.
+#   Correlations                     [GUIDE] #steps, step 3
+#   Top and over-correlation lists   [GUIDE] #steps, step 4
+#   Log history                      [GUIDE] #steps, step 6, and #the-log-tables
+#   Monitoring                       [GUIDE] #schema-monitoring-after-the-migration-ledger
+#   Custom SQL                       [GUIDE] #what-behaves-differently
 report_followup() {
     local n=1
     item() { printf '%s\n' "$*" | fold -s -w 70 | sed "1s/^/   $n. /;2,\$s/^/      /"; n=$((n + 1)); }
@@ -378,6 +485,7 @@ report_followup() {
     item "Keep the backup until the instance has been accepted. It contains credentials and all MISP data; protect and then delete it."
 }
 
+# Runs at every exit: write the report and remove the temporary directory
 on_exit() {
     local rc=$?
     trap - EXIT INT TERM HUP
@@ -389,6 +497,7 @@ on_exit() {
     rm -rf "$TMP"
     exit "$rc"
 }
+# Ctrl-C, kill or a lost terminal: record which step was interrupted
 on_signal() {
     RESULT=INTERRUPTED FAIL_REASON="Interrupted by a signal." FAILED_STEP=$CURRENT_STEP
     [ -n "$CURRENT_STEP" ] && STEPS+=("STOP|$((SECONDS - STEP_START))|$CURRENT_STEP|interrupted by a signal")
@@ -397,8 +506,18 @@ on_signal() {
 trap on_exit EXIT
 trap on_signal INT TERM HUP
 
-############################## preflight #######################################
+##############################################################################
+# SECTION 4: PREFLIGHT CHECKS
+#
+# Reads only; MISP, its database and the packages stay as they are. Each check
+# calls block() for a problem that must be solved first, or warn() for a remark.
+# All checks run before the script stops, so that you see every problem at once.
+# Requirements: [POST] #before-you-start and [GUIDE] #requirements
+##############################################################################
 
+# Operating system, and the PHP version that its packages provide.
+# [POST] #before-you-start covers Ubuntu 24.04, Ubuntu 22.04 and Debian 12;
+# the other versions follow [INST]. Containers: [POST] #with-docker.
 detect_os() {
     # shellcheck disable=SC1091
     OS_ID=$(. /etc/os-release && echo "$ID")
@@ -419,15 +538,20 @@ detect_os() {
     fi
 }
 
+# Find the PHP version that serves MISP, and the version to use from now on.
+# MISP 3.0 needs PHP 8.3 or later ([POST] #before-you-start). A version that is
+# recent enough is kept.
 detect_php() {
     local f conf versions
     WEB_MODE='' OLD_PHP=''
     WEB_SERVICE=apache2
+    # First choice: Apache with mod_php
     f=$(compgen -G '/etc/apache2/mods-enabled/php*.load' | sort -V | tail -1)
     if [ -n "$f" ]; then
         WEB_MODE=mod_php
         OLD_PHP=$(basename "$f" .load); OLD_PHP=${OLD_PHP#php}
     else
+        # Otherwise PHP-FPM: look for its socket in the Apache and nginx sites
         conf=$(grep -rhoE 'php[0-9]+\.[0-9]+-fpm' /etc/apache2/sites-enabled /etc/apache2/conf-enabled \
             /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null -R | grep -oE '[0-9]+\.[0-9]+' | sort -Vu)
         versions=${PHP_OVERRIDE:-$conf}
@@ -441,6 +565,7 @@ detect_php() {
             block "Could not tell which PHP version serves MISP (found: $(xargs <<<"$versions")). Use --php-version X.Y."
         fi
     fi
+    # Keep the current version, switch to the packaged one, or stop
     if [ -n "$OLD_PHP" ] && ver_ge "$OLD_PHP" $MIN_PHP; then
         TARGET_PHP=$OLD_PHP
     elif [ -n "$DISTRO_PHP" ]; then
@@ -456,6 +581,10 @@ detect_php() {
     CLI_PHP=$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;' 2>/dev/null)
 }
 
+# Find MISP and decide between a new upgrade and a continued one:
+#   code is 2.5  start a new upgrade
+#   code is 3.x  continue a stopped run, or report that there is nothing to do
+# Continuing is supported by MISP itself: [GUIDE] #steps, step 1.
 detect_misp() {
     [ -f "$MISP_PATH/VERSION.json" ] && [ -x "$CAKE" ] || { block "No MISP installation at $MISP_PATH (use --misp-path)."; return 1; }
     [ -e "$MISP_PATH/.git" ] || { block "$MISP_PATH is not a git checkout; this script upgrades through git."; return 1; }
@@ -487,6 +616,8 @@ detect_misp() {
     esac
 }
 
+# Is the 3.0 code reachable, and is the MISP checkout free of local changes?
+# The git checkout of [POST] #on-a-server would fail on, or lose, such changes.
 check_code() {
     local changes ahead
     gitw ls-remote --exit-code origin "$GIT_REF" >>"$LOG" 2>&1 ||
@@ -511,6 +642,7 @@ check_code() {
         foreach (array_diff_key($now, $old, ["iglocska/cake-resque" => 1]) as $k => $v) { echo "$k:$v\n"; }' "$APP/composer.json")
 }
 
+# Script addition: Composer and pip need these two sites, or a mirror
 check_downloads() {
     # Find a blocked download now, not after MISP has been taken offline.
     local h msg
@@ -525,6 +657,7 @@ check_downloads() {
     done
 }
 
+# Prepare access to the MISP database with the account from database.php
 setup_db_client() {
     # Read database.php with PHP; write a private option file, so that no
     # password ever appears on a command line.
@@ -550,8 +683,12 @@ setup_db_client() {
     DB_DUMP=$(command -v mariadb-dump || command -v mysqldump)
     [ -n "$DB_NAME" ]
 }
+# Run one SQL statement in the MISP database and print the plain result
 sql() { "$DB_CLIENT" --defaults-file="$TMP/my.cnf" -N -B "$DB_NAME" -e "$1" 2>>"$LOG"; }
 
+# Database server and version: MariaDB 10.11 or MySQL 8.4, or later.
+# [GUIDE] #requirements. This script does not handle PostgreSQL.
+# Galera clusters: [GUIDE] #how-long-it-takes-and-what-it-needs
 check_db() {
     local v min kind page
     setup_db_client || { block "Could not read $APP/Config/database.php."; return; }
@@ -577,9 +714,11 @@ check_db() {
     [ -n "$ATTR_ROWS" ] || block "The attributes table cannot be read in database $DB_NAME."
 }
 
+# Free bytes on, and device number of, the file system that holds a path
 avail() { df -B1 --output=avail "$1" 2>/dev/null | tail -1 | tr -d ' '; }
 dev() { stat -c %d "$1" 2>/dev/null; }
 
+# Script addition: is the directory given with --db-tmp-dir usable by MariaDB?
 check_db_tmp() {
     DB_TMP_ROOT=$(realpath -m "$DB_TMP_ROOT")
     if [ "${DB_KIND:-}" != MariaDB ]; then
@@ -598,6 +737,10 @@ check_db_tmp() {
     return 1
 }
 
+# Free disk space: about 3.5 times the attributes table, indexes included.
+# On MariaDB roughly half of that is for sort files in the tmpdir of the
+# database server, which is often /tmp.
+# [POST] #before-you-start and [GUIDE] #how-long-it-takes-and-what-it-needs
 check_disk() {
     local attr all datadir tmpdir bdir need_data need_tmp need_backup d
     [ -n "${ATTR_ROWS:-}" ] || return
@@ -624,6 +767,7 @@ check_disk() {
     while [ ! -d "$bdir" ]; do bdir=$(dirname "$bdir"); done
     DISK_LABEL="attributes table $(human "$attr"); conversion needs $(human $((need_data + need_tmp))), backup about $(human $need_backup)"
 
+    # Add up the needs per file system, as several directories may share one
     declare -A need=() where=()
     add() { d=$(dev "$1"); need[$d]=$((${need[$d]:-0} + $2)); where[$d]="${where[$d]:-}${where[$d]:+, }$1"; }
     if [[ $DB_HOST =~ ^(localhost|127\.0\.0\.1|::1)$ ]] && [ -d "$datadir" ]; then
@@ -645,6 +789,8 @@ check_disk() {
     done
 }
 
+# Background jobs: are they on, and do they still use CakeResque? MISP 3.0 runs
+# them with Supervisor only. [POST] #before-you-start and [JOBS]
 check_workers() {
     if [ $RESUME -eq 1 ]; then
         BACKGROUND_JOBS=$(state_get BACKGROUND_JOBS) WAS_LIVE=$(state_get WAS_LIVE)
@@ -669,6 +815,8 @@ check_workers() {
     cake Admin redisReady >>"$LOG" 2>&1 || block "MISP cannot reach Redis; see $LOG."
 }
 
+# Is this session inside tmux or screen? A closed SSH session would otherwise
+# stop the conversion halfway. [POST] #on-a-server, step 4, and [GUIDE] #steps, step 1
 in_multiplexer() {
     [ -n "${TMUX:-}${STY:-}" ] && return 0
     { [ -t 0 ] || [ -t 1 ]; } || return 0 # no terminal to lose
@@ -681,6 +829,8 @@ in_multiplexer() {
     return 1
 }
 
+# Packages that MISP 3.0 needs and that are not installed yet. The list follows
+# the installers in [INST]; supervisor comes from [JOBS] #install-requirements.
 find_missing_packages() {
     local p v=$TARGET_PHP
     PKGS=(git curl ca-certificates sudo python3 python3-venv python3-dev gcc make libfuzzy-dev
@@ -695,6 +845,7 @@ find_missing_packages() {
     done
 }
 
+# Run every check, print the summary, and stop if anything blocks the upgrade
 preflight() {
     say "${B}Preflight checks${N}"
     detect_os
@@ -735,16 +886,29 @@ preflight() {
     say "  ${G}All checks passed.${N}"
 }
 
-############################## steps ###########################################
+##############################################################################
+# SECTION 5: UPGRADE STEPS
+#
+# One function per step, in the order in which section 6 calls them. Each one
+#   - returns 0 on success, or calls fail() and returns 1, which stops the run;
+#   - puts a short result in DETAIL for the report ("SKIP:..." when not needed);
+#   - can safely run again when a stopped upgrade is continued.
+##############################################################################
 
+# apt without questions; keeps configuration files that you have changed
 apt_get() {
     run env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
         apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confold "$@"
 }
 
+# STEP: Install required packages
+# References: [INST] for the distribution, [JOBS] #install-requirements
+# Installs only what is missing.
 s_packages() {
     [ ${#MISSING[@]} -eq 0 ] && { DETAIL="SKIP:all required packages are present"; return 0; }
     apt_get update || { fail "apt-get update failed."; return 1; }
+    # Debian 12 ships PHP 8.2. Like INSTALL.debian12.sh in [INST], take PHP 8.3
+    # from the third-party repository packages.sury.org.
     if [ "$OS_ID-$OS_VER" = debian-12 ] && ! apt-cache show "php$TARGET_PHP-cli" >/dev/null 2>&1; then
         run curl -fsSLo "$TMP/sury.deb" https://packages.sury.org/debsuryorg-archive-keyring.deb &&
             run dpkg -i "$TMP/sury.deb" || { fail "Could not add the packages.sury.org keyring."; return 1; }
@@ -763,6 +927,10 @@ EOF
     DETAIL="${#MISSING[@]} package(s) installed"
 }
 
+# STEP: Activate PHP
+# Reference: [POST] #before-you-start (PHP 8.3 or later)
+# Switches the web server and the php command to the new version, if needed, and
+# checks that the extensions MISP needs are loaded.
 s_php() {
     local sapi key val old_ini new_ini tool lost mods
     if [ "$OLD_PHP" != "$TARGET_PHP" ]; then
@@ -785,6 +953,7 @@ s_php() {
             fi
             [ -f "$TMP/ini.add" ] && { printf '\n[PHP]\n; carried over from PHP %s\n' "$OLD_PHP"; cat "$TMP/ini.add"; } >>"$new_ini"
         fi
+        # Switch Apache from the old PHP version to the new one
         if [ "$WEB_MODE" = mod_php ]; then
             run a2dismod "php$OLD_PHP"
             run a2enmod "php$TARGET_PHP" || { fail "Could not enable PHP $TARGET_PHP in Apache."; return 1; }
@@ -797,6 +966,7 @@ s_php() {
         lost=$(comm -23 <("php$OLD_PHP" -m 2>/dev/null | sort -u) <("php$TARGET_PHP" -m 2>/dev/null | sort -u) | xargs)
         [ -n "$lost" ] && warn "PHP extensions loaded in $OLD_PHP but not in $TARGET_PHP: $lost. Rebuild those you need with pecl."
     fi
+    # The php command must be the new version too: Console/cake uses it
     if [ "$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')" != "$TARGET_PHP" ]; then
         for tool in php phpize php-config; do
             [ -x "/usr/bin/$tool$TARGET_PHP" ] && run update-alternatives --set $tool "/usr/bin/$tool$TARGET_PHP"
@@ -812,6 +982,8 @@ s_php() {
     if [ "$OLD_PHP" = "$TARGET_PHP" ]; then DETAIL="PHP $TARGET_PHP already in use"; else DETAIL="switched from $OLD_PHP to $TARGET_PHP"; fi
 }
 
+# STEP: Check file ownership
+# Reference: [POST] #on-a-server runs git, composer and pip as www-data
 s_ownership() {
     # git, Composer and pip run as the web server user and need write access.
     local other
@@ -821,8 +993,13 @@ s_ownership() {
     DETAIL="files now belong to $WEB_USER (first exception was $other)"
 }
 
+# Read one value from the [inet_http_server] section of the Supervisor settings
 supervisor_ini() { sed -n "/^\[inet_http_server\]/,/^\[/s/^$1 *= *//p" /etc/supervisor/supervisord.conf | head -1; }
 
+# STEP: Move workers to Supervisor
+# Reference: [JOBS], required by [POST] #before-you-start
+# Replaces CakeResque with Supervisor while MISP is still on 2.5. Skipped when
+# Supervisor is in use already, or when background jobs are off.
 s_workers() {
     if [ "$MIGRATE_WORKERS" -eq 0 ]; then
         DETAIL="SKIP:already on Supervisor"
@@ -831,6 +1008,8 @@ s_workers() {
         return 0
     fi
     local user pass port q n k conf=/etc/supervisor/conf.d/misp-workers.conf main=/etc/supervisor/supervisord.conf
+    # [JOBS] #install-requirements, item 3: let MISP talk to Supervisor, on this
+    # host only, with a random password
     if ! grep -q '^\[inet_http_server\]' $main; then
         cp -p $main "$main.before-misp-upgrade"
         pass=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -839,6 +1018,7 @@ s_workers() {
     fi
     user=$(supervisor_ini username) pass=$(supervisor_ini password) port=$(supervisor_ini port); port=${port##*:}
 
+    # [JOBS] #install-requirements, item 4: define the MISP workers
     if ! grep -rqs '^\[group:misp-workers\]' /etc/supervisor/; then
         {
             printf '[group:misp-workers]\nprograms=default,email,cache,prio,update,scheduler\n'
@@ -864,12 +1044,14 @@ EOF
         } >$conf
     fi
 
+    # [JOBS] #misp-config, item 8
     # Stop the CakeResque workers. Their systemd unit is misp-workers.service.
     if systemctl cat misp-workers.service >/dev/null 2>&1; then
         run systemctl disable --now misp-workers.service || warn "Could not disable the old misp-workers.service."
     fi
     [ -f "$APP/Console/worker/stop.sh" ] && run as_web bash "$APP/Console/worker/stop.sh"
 
+    # [JOBS] #misp-config, items 1 to 4: the settings of the SimpleBackgroundJobs tab.
     # The new queue uses the same Redis server as MISP itself.
     local pair name value
     for pair in "redis_host=$(get_setting MISP.redis_host)" "redis_port=$(get_setting MISP.redis_port)" \
@@ -882,6 +1064,7 @@ EOF
         cake Admin setSetting "SimpleBackgroundJobs.$name" "$value" >"$TMP/set.out" 2>&1 ||
             { grep -v -i password "$TMP/set.out" >>"$LOG"; fail "Could not set SimpleBackgroundJobs.$name."; return 1; }
     done
+    # [JOBS] #misp-config, items 5 and 6: restart Supervisor, check the workers
     run systemctl enable supervisor
     run systemctl restart supervisor || { fail "Supervisor did not start; see the log."; return 1; }
     wait_workers 60 || { fail "The Supervisor workers did not start; see $APP/tmp/logs/misp-workers-errors.log."; return 1; }
@@ -895,6 +1078,7 @@ count_workers() {
     out=$(supervisorctl status 'misp-workers:*' 2>/dev/null | grep '^misp-workers:')
     WORKERS=$(grep -c ' RUNNING ' <<<"$out")/$(grep -c . <<<"$out")
 }
+# Wait up to $1 seconds until every worker is running
 wait_workers() {
     local t=0
     while :; do
@@ -905,9 +1089,13 @@ wait_workers() {
     done
 }
 
+# STEP: Take MISP offline
+# Reference: [GUIDE] #steps, step 1. runUpgrade does this as well; doing it
+# before the backup means that the backup misses nothing.
 s_offline() {
     [ $RESUME -eq 1 ] && { DETAIL="SKIP:done in an earlier run"; return 0; }
     install -d -m 0700 "$BACKUP_ROOT" || { fail "Cannot create $BACKUP_ROOT."; return 1; }
+    # Remember the starting point, for the report and for a continued run
     rm -f "$STATE_FILE"
     state_set WAS_LIVE "$WAS_LIVE" && state_set BACKGROUND_JOBS "$BACKGROUND_JOBS" &&
         state_set OLD_VERSION "$OLD_VERSION" && state_set OLD_COMMIT "$OLD_COMMIT" &&
@@ -930,6 +1118,10 @@ s_offline() {
     fi
 }
 
+# STEP: Back up database and configuration
+# Reference: [POST] #on-a-server, step 1. The backup is the only way
+# back to 2.5. Script addition: configuration, Supervisor settings, local code
+# changes and a RESTORE.txt with the rollback commands.
 s_backup() {
     [ $RESUME -eq 1 ] && { DETAIL="SKIP:using the backup of the earlier run"; return 0; }
     local dump tables found extra=()
@@ -944,12 +1136,14 @@ s_backup() {
         "$DB_DUMP" --defaults-file="$TMP/my.cnf" --single-transaction --quick --routines --triggers \
             --hex-blob --default-character-set=utf8mb4 "${extra[@]}" "$DB_NAME" 2>>"$LOG" | gzip -c >"$dump") ||
         { fail "The database dump failed; see the log."; return 1; }
+    # Check the dump: intact archive, complete, and every table present
     gzip -t "$dump" 2>>"$LOG" && [[ $(zcat "$dump" | tail -3) == *'Dump completed'* ]] ||
         { fail "The database dump is incomplete."; return 1; }
     tables=$(sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE'")
     found=$(zcat "$dump" | grep -ac '^CREATE TABLE')
     [ "$tables" = "$found" ] || { fail "The dump holds $found of $tables tables."; return 1; }
 
+    # Configuration, encryption keys and custom images
     (umask 077
         cd "$MISP_PATH" || exit 1
         items=(app/Config)
@@ -995,6 +1189,8 @@ EOF
     state_set BACKUP_DIR "$BACKUP_DIR" && state_set BACKUP_OK 1
 }
 
+# --test-restore: load the dump into a scratch database, compare the number of
+# attributes, and drop it again. [POST] #on-a-server, step 1, asks for a restore check.
 test_restore() {
     local scratch=misp_restore_test_$$ rows rc=0
     log "test restore into $scratch"
@@ -1008,6 +1204,7 @@ test_restore() {
         { fail "Test restore: the restored database does not match."; return 1; }
 }
 
+# Wait up to two minutes until the database answers after a restart
 wait_db() {
     local t
     for ((t = 0; t < 120; t += 2)); do
@@ -1017,6 +1214,11 @@ wait_db() {
     return 1
 }
 
+# STEP: Set MariaDB temporary directory (only with --db-tmp-dir)
+# Reference: [GUIDE] #how-long-it-takes-and-what-it-needs, "Free disk"
+# MariaDB sorts the new indexes in its tmpdir, which can only be changed with a
+# restart. innodb_tmpdir is no substitute: MISP checks the space there, but
+# MariaDB 10.11 still sorts in tmpdir and the rebuild fails.
 s_dbtmp() {
     local dir=$DB_TMP_ROOT/misp-mariadb-tmp old
     [ -z "$DB_TMP_ROOT" ] && { DETAIL="SKIP:unchanged ($(sql 'SELECT @@tmpdir'))"; return 0; }
@@ -1040,9 +1242,12 @@ s_dbtmp() {
     DETAIL="MariaDB restarted, tmpdir is now $dir"
 }
 
+# STEP: Update the code
+# Reference: [POST] #on-a-server, step 2: git fetch, git checkout 3.0, git submodule update
 s_code() {
     [[ $STAGE == database || $STAGE == converted ]] || STAGE=code
     local target
+    # --ref may name a branch (the default, 3.0) or a release tag
     if gitw ls-remote --exit-code --heads origin "$GIT_REF" >>"$LOG" 2>&1; then
         run gitw fetch --no-recurse-submodules origin "+refs/heads/$GIT_REF:refs/remotes/origin/$GIT_REF" ||
             { fail "git fetch failed; see the log."; return 1; }
@@ -1062,6 +1267,8 @@ s_code() {
     DETAIL="$OLD_VERSION -> $NEW_VERSION ($(gitw rev-parse --short HEAD))"
 }
 
+# STEP: Install Composer dependencies
+# Reference: [POST] #on-a-server, step 2: composer install --no-dev --no-interaction
 s_composer() {
     local composer extra=()
     composer=$(command -v composer)
@@ -1072,6 +1279,7 @@ s_composer() {
     cmp -s "$APP/composer.lock" "$BACKUP_DIR/composer.lock" && rm -f "$APP/composer.lock"
     run as_web php "$composer" --working-dir="$APP" install --no-dev --no-interaction --prefer-dist ||
         { fail "composer install failed; see the log. Is repo.packagist.org reachable?"; return 1; }
+    # Script addition: put back packages that were added by hand
     EXTRA_COMPOSER=$(state_get EXTRA_COMPOSER | tr ' ' '\n')
     if [ -n "${EXTRA_COMPOSER:-}" ]; then
         mapfile -t extra < <(grep . <<<"$EXTRA_COMPOSER")
@@ -1086,6 +1294,9 @@ s_composer() {
     fi
 }
 
+# STEP: Install Python dependencies
+# Reference: [POST] #on-a-server, step 2: venv/bin/pip install -r requirements.txt
+# Script addition: creates the venv when it is missing or broken.
 s_python() {
     local venv=$MISP_PATH/venv created=0
     if ! as_web "$venv/bin/python" -m pip --version >>"$LOG" 2>&1; then
@@ -1103,8 +1314,14 @@ s_python() {
     fi
 }
 
+# STEP: Convert the database. This is the long step, and the point of no return.
+# References: [POST] #on-a-server, step 3 (migrationStatus) and step 4 (runUpgrade)
+#             [GUIDE] #steps, step 1
+#             [GUIDE] #attribute-values-move-to-a-value-table-misp-30
+# If it stops, MISP stays offline and a new run continues where it stopped.
 s_convert() {
     local c rc
+    # Review what is pending: cake Admin migrationStatus
     c=$(migration_counts) || { fail "Console/cake Admin migrationStatus failed; see the log."; return 1; }
     read -r PENDING _ <<<"$c"
     run cake Admin migrationStatus
@@ -1114,6 +1331,7 @@ s_convert() {
     # Show progress on the terminal; the log keeps every line.
     cake Admin runUpgrade 2>&1 9>&- | tee -a "$LOG" |
         sed -u -e '/^ *Watch it:/d;/^applied /d' -e 's/^/      /'
+    # Success means exit code 0 and nothing pending or failed in the ledger
     rc=${PIPESTATUS[0]}
     printf '  %-44s ' "Convert the database (runUpgrade)"
     c=$(migration_counts) || { fail "The migration status cannot be read after runUpgrade."; return 1; }
@@ -1130,6 +1348,9 @@ s_convert() {
     DETAIL="$PENDING migrations were pending, $a applied in total"
 }
 
+# STEP: Restart web server and go live
+# References: [POST] #on-a-server, step 5, and [GUIDE] #steps, step 2
+# The restart clears PHP caches that still hold the old database layout.
 s_restart() {
     run systemctl restart "$WEB_SERVICE" || { fail "$WEB_SERVICE did not restart. Restart it by hand; stale caches break pages."; return 1; }
     [ "${NEW_VENV:-0}" -eq 1 ] && { run cake Admin setSetting MISP.python_bin "$MISP_PATH/venv/bin/python" ||
@@ -1151,6 +1372,9 @@ s_restart() {
     fi
 }
 
+# STEP: Verify the result
+# Reference: [GUIDE] #schema-monitoring-after-the-migration-ledger
+# Script addition: also checks the workers, the live status and the login page.
 s_verify() {
     local p f d a url code diag
     NEW_VERSION=$(misp_version)
@@ -1178,12 +1402,19 @@ s_verify() {
     DETAIL="MISP $NEW_VERSION, no pending or failed migrations"
 }
 
-############################## main ############################################
+##############################################################################
+# SECTION 6: MAIN PROGRAM
+#
+# Preflight, confirmation, then the steps in order. A step that fails ends the
+# script, and on_exit writes the report.
+##############################################################################
 
 MISSING=()
 preflight
 [ $CHECK_ONLY -eq 1 ] && { say ""; say "Check only: nothing was changed."; exit 0; }
 
+# Ask for confirmation, unless --yes was given.
+# Times quoted: [GUIDE] #how-long-it-takes-and-what-it-needs
 if [ $ASSUME_YES -eq 0 ]; then
     cat <<EOF
 
@@ -1196,24 +1427,30 @@ EOF
     [ "$answer" = upgrade ] || { echo "Cancelled. Nothing was changed."; exit 0; }
 fi
 
+# From here on the system is changed. A continued run picks up its old STAGE.
 STARTED=1
 [ $RESUME -eq 1 ] && STAGE=$(state_get STAGE) && STAGE=${STAGE:-code}
 say ""
 say "${B}Upgrading (log: $LOG)${N}"
+# Prepare the server. MISP 2.5 stays online, apart from short restarts.
 step "Install required packages" s_packages
 step "Activate PHP $TARGET_PHP" s_php
 step "Check file ownership" s_ownership
 step "Move workers to Supervisor" s_workers
+# Go offline and save everything. MISP is still 2.5 after this block.
 step "Take MISP offline" s_offline
 step "Back up database and configuration" s_backup
 step "Set MariaDB temporary directory" s_dbtmp
+# Install MISP 3.0 and convert the database
 step "Update the code to $GIT_REF" s_code
 step "Install Composer dependencies" s_composer
 step "Install Python dependencies" s_python
 step "Convert the database (runUpgrade)" s_convert
+# Return to service and check the result
 step "Restart web server and go live" s_restart
 step "Verify the result" s_verify
 
+# Done. The state file moves into the backup, so a later run starts afresh.
 RESULT=SUCCESS
 [ ${#WARNINGS[@]} -gt 0 ] && RESULT="SUCCESS WITH WARNINGS"
 mv "$STATE_FILE" "$BACKUP_DIR/state" 2>/dev/null
