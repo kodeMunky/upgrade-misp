@@ -1,0 +1,54 @@
+// Flow of upgrade-misp-3.0.sh. Render: dot -Tsvg misp-upgrade-flow.dot -o misp-upgrade-flow.svg
+digraph misp_upgrade {
+  graph [rankdir=TB, fontname="DejaVu Sans", fontsize=15, labelloc=t, ranksep=0.34, nodesep=0.75, splines=ortho, labeljust=l, newrank=false,
+         label=<<B>upgrade-misp-3.0.sh: MISP 2.5 to 3.0</B><BR/><FONT POINT-SIZE="11">Bold: what happens. Second line: function in the script. Blue: official documentation.</FONT><BR/> >];
+  node  [shape=box, style="filled,rounded", fillcolor=white, color="#5b6b7b", fontname="DejaVu Sans", fontsize=11, margin="0.16,0.08", width=4.7];
+  edge  [color="#44525f", fontname="DejaVu Sans", fontsize=10, arrowsize=0.75];
+
+  start [label="Start: sudo ./upgrade-misp-3.0.sh", shape=oval, fillcolor="#e8edf2"];
+
+  subgraph cluster_pre { label="1  Preflight: reads only"; style="filled,rounded"; color="#c9d6e3"; fillcolor="#f3f7fb"; fontsize=12;
+    c1 [label=<<B>System, MISP and PHP version</B><BR/>detect_os, detect_misp, detect_php<BR/><FONT COLOR="#1f5fa8">Release post: Before you start</FONT>>];
+    c2 [label=<<B>Local code changes and downloads</B><BR/>check_code, check_downloads>];
+    c3 [label=<<B>Database version and free disk space</B><BR/>check_db, check_disk<BR/><FONT COLOR="#1f5fa8">Upgrade guide: Requirements; How long it takes</FONT>>];
+    c4 [label=<<B>Workers, Redis and missing packages</B><BR/>check_workers, find_missing_packages>];
+  }
+  q1 [label="Anything blocking?", shape=diamond, style=filled, fillcolor="#fff6dc", width=2.6, margin="0.02,0.02"];
+  q2 [label="Only --check,\nor not confirmed?", shape=diamond, style=filled, fillcolor="#fff6dc", width=2.6, margin="0.02,0.02"];
+
+  subgraph cluster_prep { label="2  Prepare the server: MISP 2.5 online"; style="filled,rounded"; color="#c9d6e3"; fillcolor="#f3f7fb"; fontsize=12;
+    p1 [label=<<B>Install packages, activate PHP 8.3+</B><BR/>s_packages, s_php<BR/><FONT COLOR="#1f5fa8">MISP installers</FONT>>];
+    p2 [label=<<B>Check file ownership</B><BR/>s_ownership>];
+    p3 [label=<<B>Replace CakeResque with Supervisor</B><BR/>s_workers<BR/><FONT COLOR="#1f5fa8">Background jobs migration guide</FONT>>];
+  }
+  subgraph cluster_save { label="3  Protect: MISP 2.5 offline"; style="filled,rounded"; color="#e3d3ae"; fillcolor="#fdf8ec"; fontsize=12;
+    b1 [label=<<B>Take MISP offline, stop workers</B><BR/>s_offline>];
+    b2 [label=<<B>Back up and check the backup</B><BR/>s_backup, test_restore<BR/><FONT COLOR="#1f5fa8">Release post: On a server, step 1</FONT>>];
+    b3 [label=<<B>Move the MariaDB tmpdir (--db-tmp-dir only)</B><BR/>s_dbtmp<BR/><FONT COLOR="#1f5fa8">Upgrade guide: Free disk</FONT>>];
+  }
+  subgraph cluster_up { label="4  Upgrade: MISP offline"; style="filled,rounded"; color="#e3d3ae"; fillcolor="#fdf8ec"; fontsize=12;
+    u1 [label=<<B>Code, Composer and Python dependencies</B><BR/>s_code, s_composer, s_python<BR/><FONT COLOR="#1f5fa8">Release post: On a server, step 2</FONT>>];
+    u2 [label=<<B>Convert the database: one-way</B><BR/>s_convert<BR/><FONT COLOR="#1f5fa8">Release post: On a server, steps 3 and 4</FONT>>, fillcolor="#fbe3dd", color="#b5533c", penwidth=1.6];
+  }
+  subgraph cluster_back { label="5  Return to service"; style="filled,rounded"; color="#bcdcc6"; fillcolor="#f0f8f2"; fontsize=12;
+    r1 [label=<<B>Restart the web server, go live</B><BR/>s_restart<BR/><FONT COLOR="#1f5fa8">Release post: On a server, step 5</FONT>>];
+    r2 [label=<<B>Verify migrations, workers and login page</B><BR/>s_verify<BR/><FONT COLOR="#1f5fa8">Upgrade guide: Schema monitoring</FONT>>];
+  }
+  ok [label=<<B>Report: success and remaining actions</B><BR/>on_exit, write_report, report_followup<BR/><FONT COLOR="#1f5fa8">Release post: On a server, step 6</FONT>>, fillcolor="#d9efdf", color="#3f8457"];
+
+  node [width=2.7];
+  stop2 [label="List the problems\nExit 2, nothing changed", fillcolor="#fbe3dd", color="#b5533c"];
+  stop0 [label="Exit 0, nothing changed", fillcolor="#e8edf2"];
+  bad [label=<<B>Any step fails or is interrupted</B><BR/>on_exit, write_report, report_recovery<BR/>Report: how far it got, what to do next>, fillcolor="#fbe3dd", color="#b5533c"];
+  again [label=<<B>Fix the cause, run the script again</B><BR/>It continues after the saved backup,<BR/>or starts again if the code is still 2.5>, fillcolor="#e8edf2"];
+
+  start -> c1 -> c2 -> c3 -> c4 -> q1;
+  q1 -> q2 [xlabel="no   "]; q2 -> p1 [minlen=2, xlabel="no: upgrade   "];
+  q1 -> stop2 [xlabel="yes     ", minlen=2]; q2 -> stop0 [xlabel="yes     ", minlen=2];
+  { rank=same; q1; stop2; } { rank=same; q2; stop0; }
+  p1 -> p2 -> p3 -> b1 -> b2 -> b3 -> u1 -> u2 -> r1 -> r2 -> ok;
+  edge [style=dashed, color="#b5533c"];
+  p2 -> bad [constraint=false]; b2 -> bad [constraint=false]; u2 -> bad [constraint=false]; r1 -> bad [constraint=false];
+  edge [style=solid, color="#44525f"];
+  stop0 -> bad [style=invis, minlen=7]; bad -> again [minlen=2]; again -> start [constraint=false];
+}
